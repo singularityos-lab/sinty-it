@@ -1,11 +1,11 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 using Singularity.Accounts;
 
 namespace Sinty.It {
 
     public class ItWindow : Singularity.Widgets.Window {
-        private Gtk.Application app;
+        private Sit.Application app;
         private AppSidebar sidebar;
         private SidebarRow devices_row;
         private SidebarRow requests_row;
@@ -21,7 +21,7 @@ namespace Sinty.It {
         private string? shown_device = null;
         private bool busy = false;
 
-        public ItWindow(Gtk.Application app) {
+        public ItWindow(Sit.Application app) {
             Object(application: app);
             this.app = app;
             set_default_size(1000, 700);
