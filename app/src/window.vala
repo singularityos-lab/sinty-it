@@ -42,7 +42,7 @@ namespace Sinty.It {
                 "list-add-symbolic", _("Add Organization Account"), _("Settings, Online Accounts, Organization"), open_accounts), "signed-out");
             stack.add_named(state_page(_("Managing devices needs a recent confirmation on one of your devices."),
                 "dialog-password-symbolic", _("Confirm on a Device"), _("Sign in again with your organization"), () => step_up()), "stronger");
-            stack.add_named(state_page(_("This account does not manage devices. Ask an administrator of your organization to add you."),
+            stack.add_named(state_page(_("This account does not manage devices. Ask an organization administrator to add you."),
                 "avatar-default-symbolic", _("Open Online Accounts"), _("Use a different organization account"), open_accounts), "refused");
             var loading = new StatusPage();
             loading.title = _("Loading");
@@ -260,7 +260,7 @@ namespace Sinty.It {
             if (d.boot_health != "") safety.add_row(new ActionRow(_("Updates"), update_label(d.boot_health), "software-update-available-symbolic"));
             device_box.append(safety);
 
-            var actions = new PreferencesGroup(_("Actions"), _("The device carries these out the next time it checks in."));
+            var actions = new PreferencesGroup(_("Actions"), _("Applied at the device's next check-in."));
             string[,] kinds = {
                 { "lock", "system-lock-screen-symbolic" },
                 { "logout", "system-log-out-symbolic" },
@@ -279,13 +279,13 @@ namespace Sinty.It {
             }
             device_box.append(actions);
 
-            var danger = new PreferencesGroup(_("Erase and Remove"), _("Erasing needs a second administrator to approve it."));
+            var danger = new PreferencesGroup(_("Erase and Remove"), _("Erasing requires approval from a second administrator."));
             var wipe = new ActionRow(_("Erase"), _("Deletes everything on the device and resets it"), "edit-delete-symbolic");
             var wipe_btn = new Button.with_label(_("Erase…"));
             wipe_btn.valign = Align.CENTER;
             wipe_btn.add_css_class("destructive-action");
             wipe_btn.clicked.connect(() => confirm(_("Erase %s?").printf(d.name),
-                _("Everything on %s is deleted once another administrator approves.").printf(d.name), _("Erase"),
+                _("Erases %s after a second administrator approves.").printf(d.name), _("Erase"),
                 () => act("send", d.id, "wipe", _("Erasing %s waits for a second administrator").printf(d.name))));
             wipe.add_suffix(wipe_btn);
             danger.add_row(wipe);
@@ -321,7 +321,7 @@ namespace Sinty.It {
                 var empty = new StatusPage();
                 empty.icon_name = "emblem-ok-symbolic";
                 empty.title = _("Nothing to Approve");
-                empty.description = _("Erasing a device needs a second administrator. Those requests appear here.");
+                empty.description = "";
                 requests_box.append(empty);
                 stack.visible_child_name = "requests";
                 return;
@@ -340,7 +340,7 @@ namespace Sinty.It {
                     approve.valign = Align.CENTER;
                     approve.add_css_class("destructive-action");
                     approve.clicked.connect(() => confirm(_("Approve: %s on %s?").printf(kind_label(c.kind), device),
-                        _("%s asked for this. Once approved, %s carries it out at its next check-in.").printf(c.by, device), _("Approve"),
+                        _("Requested by %s. Once approved, %s applies it at its next check-in.").printf(c.by, device), _("Approve"),
                         () => act("approve", id, "", _("Approved"))));
                     row.add_suffix(approve);
                 }

@@ -152,11 +152,11 @@ namespace Sinty.It {
         private static string message_for(string code, uint status) {
             switch (code) {
                 case "second_admin": return _("Another administrator has to approve this.");
-                case "not_waiting": return _("This request is no longer waiting.");
-                case "not_found": return _("The device is no longer managed.");
-                case "unknown_command": return _("This device does not know that action.");
+                case "not_waiting": return _("Request expired.");
+                case "not_found": return _("Device no longer managed.");
+                case "unknown_command": return _("Unsupported action on this device.");
             }
-            return _("The server answered with an error (%u).").printf(status);
+            return _("Server error %u.").printf(status);
         }
 
         public async void sign_in_again() throws Error {
