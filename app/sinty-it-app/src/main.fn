@@ -1,0 +1,50 @@
+package main
+
+import sinty.i18n as i18n
+import sinty
+import std.text
+import texts
+
+fn tr(message String) String { i18n.TrIn("sinty-it", message) }
+
+fn trn(singular String, plural String, count i32) String { i18n.TrNIn("sinty-it", singular, plural, count) }
+
+fn activateCode() u64 { 1 }
+
+fn commandCode() u64 { 2 }
+
+fn windowClosedCode() u64 { 3 }
+
+fn main(args [String]) i32 {
+    var arguments = texts.NewList()
+    arguments.Append("sinty-it-app")
+    var at usize = 0
+    while at < len(args) {
+        arguments.Append(text.Copy(args[at]))
+        at += 1
+    }
+    i18n.SetLocale("sinty-it", i18n.ProgramLocaleDirectory())
+    const runtime = sinty.Start("dev.sinty.IT", tr("Sinty IT"))
+    const application = sinty.NewApplication("dev.sinty.IT", runtime.Emitter(), true, activateCode(), commandCode())
+    sinty.RunApplication($application, arguments, fn(application sinty.Application) i32 capture($runtime) {
+        serveIt(runtime, application)
+    })
+}
+
+/// Keeps one window, presents it at every activation and ends when it closes.
+fn serveIt(runtime sinty.Runtime, application sinty.Application) i32 {
+    const emitter = runtime.Emitter()
+    var window Option<sinty.AppWindow> = .None
+    while true {
+        const event = runtime.Next() else { return 0 }
+        if event.Code == windowClosedCode() return 0
+        if event.Code != activateCode() && event.Code != commandCode() continue
+        const shown = match window {
+            Some(found): found
+            None: newItWindow(application, emitter)
+        }
+        shown.Present()
+        window = .Some(shown)
+    }
+    0
+}

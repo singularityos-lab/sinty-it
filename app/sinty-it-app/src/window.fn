@@ -1,0 +1,713 @@
+package main
+
+import gvariant
+import reals
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sit
+import sit.gio as gio
+import std.format
+import std.text
+import texts
+
+/// The widgets of the window.
+struct itView {
+    window sinty.AppWindow
+    devicesRow sinty.SidebarRow
+    requestsRow sinty.SidebarRow
+    activityRow sinty.SidebarRow
+    stack sit.Stack
+    failurePage sinty.StatusPage
+    devicesBox sinty.PreferencesPage
+    deviceBox sinty.PreferencesPage
+    requestsBox sinty.PreferencesPage
+    activityBox sinty.PreferencesPage
+}
+
+/// What the window shows and the server it reads.
+struct itState {
+    server col.Vec<fleet>
+    me String
+    section String
+    device String
+    busy bool
+    names col.Map<String>
+}
+
+@threadlocal
+var state itState = itState { server = col.NewVec<fleet>() me = "" section = "devices" device = "" busy = false names = col.NewMap<String>() }
+
+fn currentFleet() Option<fleet> {
+    state.With(fn(held itState) Option<fleet> {
+        if held.server.Len() == 0 return .None
+        .Some(col.At(held.server, 0))
+    })
+}
+
+fn shownSection() String { state.With(fn(held itState) String { text.Copy(held.section) }) }
+
+fn shownDevice() String { state.With(fn(held itState) String { text.Copy(held.device) }) }
+
+fn currentUser() String { state.With(fn(held itState) String { text.Copy(held.me) }) }
+
+fn deviceName(id String, fallback String) String {
+    state.With(fn(held itState) String capture(id, fallback) {
+        var name = text.Copy(fallback)
+        discard held.names.Visit(id, fn(found String) void capture(&name) { name = text.Copy(found) })
+        name
+    })
+}
+
+fn choose(section String, device String) void {
+    state.Edit(fn(&held itState) void capture(section, device) {
+        if !text.IsEmpty(section) { held.section = text.Copy(section) }
+        held.device = text.Copy(device)
+    })
+}
+
+/// Builds the window and starts reading the organization account.
+fn newItWindow(application sinty.Application, emitter sinty.Emitter) sinty.AppWindow {
+    const window = sinty.NewAppWindowFor(application, tr("Sinty IT"), 1000, 700, emitter, windowClosedCode())
+    const sidebar = sinty.NewAppSidebar(220)
+    sidebar.Content.Append(sinty.NewSidebarSectionLabel(tr("Organization")))
+    const devicesRow = sinty.NewSidebarRow("computer-symbolic", tr("Devices"))
+    const requestsRow = sinty.NewSidebarRow("emblem-important-symbolic", tr("Requests"))
+    const activityRow = sinty.NewSidebarRow("document-open-recent-symbolic", tr("Activity"))
+    sidebar.Content.Append(devicesRow.Button)
+    sidebar.Content.Append(requestsRow.Button)
+    sidebar.Content.Append(activityRow.Button)
+    window.SetSidebar(sidebar.Root)
+    window.SetSidebarVisible(true)
+
+    const stack = sit.NewStack()
+    stack.SetTransitionType(.Crossfade)
+    const failurePage = sinty.NewStatusPage("network-error-symbolic", tr("Cannot Reach Sinty IT"), "")
+    const shown = itView {
+        window = window devicesRow = devicesRow requestsRow = requestsRow activityRow = activityRow stack = stack
+        failurePage = failurePage devicesBox = sinty.NewPreferencesPage() deviceBox = sinty.NewPreferencesPage()
+        requestsBox = sinty.NewPreferencesPage() activityBox = sinty.NewPreferencesPage()
+    }
+    discard window.AddBubbleIcon("view-refresh-symbolic", tr("Refresh"), fn() void capture(shown) { refresh(shown) })
+
+    addStatePage(stack, "signed-out", tr("Add your organization account in Settings to manage its devices."),
+        "list-add-symbolic", tr("Add Organization Account"), tr("Settings, Online Accounts, Organization"),
+        fn() void capture(shown) { openAccounts(shown) })
+    addStatePage(stack, "stronger", tr("Managing devices needs a recent confirmation on one of your devices."),
+        "dialog-password-symbolic", tr("Confirm on a Device"), tr("Sign in again with your organization"),
+        fn() void capture(shown) { stepUp(shown) })
+    addStatePage(stack, "refused", tr("This account does not manage devices. Ask an organization administrator to add you."),
+        "avatar-default-symbolic", tr("Open Online Accounts"), tr("Use a different organization account"),
+        fn() void capture(shown) { openAccounts(shown) })
+    const loading = sinty.NewStatusPage("", tr("Loading"), "")
+    const spinner = sit.NewSpinner()
+    spinner.SetSpinning(true)
+    loading.SetChild(.Some(spinner.AsWidget()))
+    discard stack.AddNamed(loading.Root, "loading")
+    const retry = sit.NewButtonWithLabel(tr("Try Again"))
+    retry.SetHalign(.Center)
+    retry.AddCssClass("suggested-action")
+    discard retry.OnClicked(fn() void capture(shown) { refresh(shown) })
+    failurePage.SetChild(.Some(retry.AsWidget()))
+    discard stack.AddNamed(failurePage.Root, "failure")
+    addPage(stack, "devices", shown.devicesBox)
+    addPage(stack, "device", shown.deviceBox)
+    addPage(stack, "requests", shown.requestsBox)
+    addPage(stack, "activity", shown.activityBox)
+    window.SetContent(stack)
+    stack.SetVisibleChildName("loading")
+
+    connectSection(shown, devicesRow, "devices")
+    connectSection(shown, requestsRow, "requests")
+    connectSection(shown, activityRow, "activity")
+    addActions(application, shown)
+
+    const manager = sinty.AccountsManagerDefault()
+    discard manager.OnAccountAdded(fn(account sinty.Account) void capture(shown) {
+        discard account
+        refresh(shown)
+    })
+    discard manager.OnAccountChanged(fn(account sinty.Account) void capture(shown) {
+        discard account
+        refresh(shown)
+    })
+    discard manager.OnAccountRemoved(fn(account sinty.Account) void capture(shown) {
+        discard account
+        refresh(shown)
+    })
+    manager.Load(fn() void capture(shown) { refresh(shown) })
+    window
+}
+
+fn connectSection(shown itView, row sinty.SidebarRow, name String) void {
+    const section = text.Copy(name)
+    discard row.Button.OnClicked(fn() void capture(shown, $section) {
+        choose(section, "")
+        refresh(shown)
+    })
+}
+
+fn addActions(application sinty.Application, shown itView) void {
+    const group = shown.window.Window.AsApplicationWindow() else { return }
+    const again = sit.NewSimpleAction("refresh", .None)
+    discard again.OnActivate(fn(parameter Option<gvariant.Variant>) void capture(shown) {
+        discard parameter
+        refresh(shown)
+    })
+    group.AddAction(again)
+    const section = sit.NewSimpleAction("section", .Some("s"))
+    discard section.OnActivate(fn(parameter Option<gvariant.Variant>) void capture(shown) {
+        choose(parameterText(parameter), "")
+        refresh(shown)
+    })
+    group.AddAction(section)
+    const device = sit.NewSimpleAction("device", .Some("s"))
+    discard device.OnActivate(fn(parameter Option<gvariant.Variant>) void capture(shown) {
+        choose("", parameterText(parameter))
+        refresh(shown)
+    })
+    group.AddAction(device)
+    const confirmation = sit.NewSimpleAction("confirm-on-device", .None)
+    discard confirmation.OnActivate(fn(parameter Option<gvariant.Variant>) void capture(shown) {
+        discard parameter
+        stepUp(shown)
+    })
+    group.AddAction(confirmation)
+    application.SetAccels("win.refresh", ["<Control>r", "F5"])
+    application.SetAccels("win.section::requests", ["<Alt>2"])
+    application.SetAccels("win.section::activity", ["<Alt>3"])
+    application.SetAccels("win.section::devices", ["<Alt>1", "<Alt>Left"])
+}
+
+fn parameterText(parameter Option<gvariant.Variant>) String {
+    match parameter {
+        Some(found): found.Text()
+        None: ""
+    }
+}
+
+fn addStatePage(stack sit.Stack, name String, subtitle String, icon String, command String, detail String, $chosen fn() void) void {
+    const page = sinty.NewWelcomePage("dev.sinty.IT", tr("Sinty IT"), subtitle)
+    page.SetState(true)
+    page.AddAction(icon, command, detail, $chosen)
+    discard stack.AddNamed(page.Root, name)
+}
+
+fn addPage(stack sit.Stack, name String, page sinty.PreferencesPage) void {
+    sinty.ApplyDefaultBubbleInset(page.Box)
+    const scroll = sit.NewScrolledWindow()
+    scroll.SetPolicy(.Never, .Automatic)
+    scroll.SetChild(page.Box)
+    discard stack.AddNamed(scroll, name)
+}
+
+fn clear(box sit.Box) void {
+    while true {
+        const child = box.GetFirstChild() else { return }
+        box.Remove(child)
+    }
+}
+
+fn openAccounts(shown itView) void {
+    const bus = sinty.SessionBus() else {
+        toast(shown, tr("Open Settings, Online Accounts, to add your organization."))
+        return
+    }
+    bus.Call("dev.sinty.desktop", "/dev/sinty/Shell", "dev.sinty.Shell", "OpenSettings",
+        sinty.VariantTuple1(sinty.VariantText("accounts")), 5000,
+        fn(reply Option<sinty.Variant>, problem String) void capture(shown) {
+            discard reply
+            if problem != "" { toast(shown, tr("Open Settings, Online Accounts, to add your organization.")) }
+        })
+}
+
+/// Picks the first account with a management server, keeping the current one when it still fits.
+fn pick() void {
+    const accounts = sinty.AccountsManagerDefault().GetAccountsFor(.Devices)
+    var index = 0
+    while index < accounts.Len() {
+        const account = col.At(accounts, index)
+        index += 1
+        const address = fleetAddress(account) else { continue }
+        state.Edit(fn(&held itState) void capture(account, address) {
+            if held.server.Len() > 0 {
+                const found = col.At(held.server, 0)
+                if text.Equal(found.account.Id(), account.Id()) && text.Equal(found.baseUrl, address) return
+            }
+            held.server = col.NewVec<fleet>()
+            held.server.Push(fleet { account = account.Clone() baseUrl = text.Copy(address) })
+            held.me = ""
+        })
+        return
+    }
+    state.Edit(fn(&held itState) void { held.server = col.NewVec<fleet>() })
+}
+
+fn refresh(shown itView) void {
+    pick()
+    const section = shownSection()
+    shown.devicesRow.SetActive(section == "devices")
+    shown.requestsRow.SetActive(section == "requests")
+    shown.activityRow.SetActive(section == "activity")
+    const server = currentFleet() else {
+        shown.stack.SetVisibleChildName("signed-out")
+        return
+    }
+    const started = state.Edit(fn(&held itState) bool {
+        if held.busy return false
+        held.busy = true
+        true
+    })
+    if !started return
+    if currentUser() != "" {
+        loadWaiting(shown, $server)
+        return
+    }
+    const next = server.Clone()
+    server.loadMe(fn(result Result<String, fleetProblem>) void capture(shown, var $next) {
+        match result {
+            Ok(user): {
+                state.Edit(fn(&held itState) void capture(user) { held.me = text.Copy(user) })
+                loadWaiting(shown, next.Clone())
+            }
+            Err(problem): loadFailed(shown, problem)
+        }
+    })
+}
+
+fn loadFinished() void { state.Edit(fn(&held itState) void { held.busy = false }) }
+
+fn loadFailed(shown itView, problem fleetProblem) void {
+    match problem.kind {
+        Stronger: shown.stack.SetVisibleChildName("stronger")
+        Refused: shown.stack.SetVisibleChildName("refused")
+        SignedOut: shown.stack.SetVisibleChildName("signed-out")
+        Failed: {
+            shown.failurePage.SetDescription(problem.message)
+            shown.stack.SetVisibleChildName("failure")
+        }
+    }
+    loadFinished()
+}
+
+fn loadWaiting(shown itView, $server fleet) void {
+    const next = server.Clone()
+    server.waiting(fn(result Result<col.Vec<fleetCommand>, fleetProblem>) void capture(shown, $next) {
+        match result {
+            Ok(waiting): {
+                shown.requestsRow.SetBadge(if waiting.Len() > 0 { number(waiting.Len()) } else { "" })
+                loadSection(shown, next, waiting)
+            }
+            Err(problem): loadFailed(shown, problem)
+        }
+    })
+}
+
+fn loadSection(shown itView, server fleet, waiting col.Vec<fleetCommand>) void {
+    const device = shownDevice()
+    if device != "" {
+        server.device(device, fn(result Result<fleetDetail, fleetProblem>) void capture(shown) {
+            match result {
+                Ok(found): {
+                    showDevice(shown, found.device, found.commands)
+                    loadFinished()
+                }
+                Err(problem): loadFailed(shown, problem)
+            }
+        })
+        return
+    }
+    if shownSection() == "requests" {
+        showRequests(shown, waiting)
+        loadFinished()
+        return
+    }
+    if shownSection() == "activity" {
+        server.activity(fn(result Result<fleetActivity, fleetProblem>) void capture(shown) {
+            match result {
+                Ok(found): {
+                    found.names.Each(fn(id String, name String) void { rememberName(id, name) })
+                    showActivity(shown, found.entries)
+                    loadFinished()
+                }
+                Err(problem): loadFailed(shown, problem)
+            }
+        })
+        return
+    }
+    server.devices(fn(result Result<col.Vec<fleetDevice>, fleetProblem>) void capture(shown) {
+        match result {
+            Ok(found): {
+                showDevices(shown, found)
+                loadFinished()
+            }
+            Err(problem): loadFailed(shown, problem)
+        }
+    })
+}
+
+fn rememberName(id String, name String) void {
+    state.Edit(fn(&held itState) void capture(id, name) { held.names.Set(id, text.Copy(name)) })
+}
+
+fn row(title String, subtitle String, icon String) sinty.ActionRow {
+    const made = sinty.NewActionRow(title, subtitle)
+    if icon != "" { made.SetIconName(icon) }
+    made
+}
+
+fn showDevices(shown itView, list col.Vec<fleetDevice>) void {
+    const box = shown.devicesBox
+    clear(box.Box)
+    if list.Len() == 0 {
+        box.Box.Append(sinty.NewStatusPage("computer-symbolic", tr("No Devices Yet"),
+            tr("Create an enrollment code in the Sinty IT console, then enroll each device from Settings, About, Organization.")).Root)
+        shown.stack.SetVisibleChildName("devices")
+        return
+    }
+    var problems = 0
+    list.Each(fn(index i32, device fleetDevice) void capture(&problems) {
+        discard index
+        if device.issues.Len() > 0 { problems += 1 }
+    })
+    const attention = sinty.NewPreferencesGroup(tr("Need Attention"))
+    const fine = sinty.NewPreferencesGroup(if problems > 0 { tr("Other Devices") } else { "" })
+    list.Each(fn(index i32, device fleetDevice) void capture(shown, attention, fine) {
+        discard index
+        rememberName(device.id, device.name)
+        const troubled = device.issues.Len() > 0
+        const subtitle = if troubled { problemList(device.issues) } else { describe(device) }
+        const entry = row(device.name, subtitle, if troubled { "dialog-warning-symbolic" } else { "computer-symbolic" })
+        const seen = sit.NewLabel(ago(device.seen))
+        seen.AddCssClass("dim-label")
+        entry.AddSuffix(seen)
+        entry.AddSuffix(sit.NewImageFromIconName("go-next-symbolic"))
+        entry.Row.SetActivatable(true)
+        const id = text.Copy(device.id)
+        entry.OnActivated(fn() void capture(shown, $id) {
+            choose("", id)
+            refresh(shown)
+        })
+        if troubled {
+            attention.AddRow(entry.AsWidget())
+        } else {
+            fine.AddRow(entry.AsWidget())
+        }
+    })
+    if problems > 0 { box.Box.Append(attention.Root) }
+    if problems < list.Len() { box.Box.Append(fine.Root) }
+    shown.stack.SetVisibleChildName("devices")
+}
+
+fn suffixButton(entry sinty.ActionRow, label String, destructive bool, $clicked fn() void) void {
+    const button = sit.NewButtonWithLabel(label)
+    button.SetValign(.Center)
+    if destructive { button.AddCssClass("destructive-action") }
+    discard button.OnClicked($clicked)
+    entry.AddSuffix(button)
+}
+
+fn showDevice(shown itView, device fleetDevice, commands col.Vec<fleetCommand>) void {
+    const box = shown.deviceBox.Box
+    clear(box)
+    const head = sinty.NewDescribedPreferencesGroup(device.name, describe(device))
+    head.AddRow(row(tr("Last Seen"), ago(device.seen), "network-transmit-receive-symbolic").AsWidget())
+    if device.lastUser != "" { head.AddRow(row(tr("Last Signed In"), device.lastUser, "avatar-default-symbolic").AsWidget()) }
+    head.AddRow(row(tr("Group"), device.group, "folder-symbolic").AsWidget())
+    if device.diskFree > 0 {
+        const size = u64.From(device.diskFree) else { 0 }
+        head.AddRow(row(tr("Free Space"), gio.FormatSize(size), "drive-harddisk-symbolic").AsWidget())
+    }
+    box.Append(head.Root)
+
+    const safety = sinty.NewPreferencesGroup(tr("Protection"))
+    safety.AddRow(checkRow(tr("Disk Encryption"), device.encrypted, tr("On"), tr("Off: data can be read from the drive")).AsWidget())
+    safety.AddRow(checkRow(tr("Keys Sealed to This Hardware"), device.sealed, tr("Yes"), tr("No: the drive unlocks elsewhere")).AsWidget())
+    safety.AddRow(checkRow(tr("Firewall"), device.firewall, tr("On"), tr("Off")).AsWidget())
+    if device.bootHealth != "" {
+        safety.AddRow(row(tr("Updates"), updateLabel(device.bootHealth), "software-update-available-symbolic").AsWidget())
+    }
+    box.Append(safety.Root)
+
+    const actions = sinty.NewDescribedPreferencesGroup(tr("Actions"), tr("Applied at the device's next check-in."))
+    addAction(actions, shown, device, "lock", "system-lock-screen-symbolic")
+    addAction(actions, shown, device, "logout", "system-log-out-symbolic")
+    addAction(actions, shown, device, "reboot", "system-reboot-symbolic")
+    addAction(actions, shown, device, "update", "software-update-available-symbolic")
+    addAction(actions, shown, device, "sync-policy", "emblem-synchronizing-symbolic")
+    box.Append(actions.Root)
+
+    const danger = sinty.NewDescribedPreferencesGroup(tr("Erase and Remove"), tr("Erasing requires approval from a second administrator."))
+    const wipe = row(tr("Erase"), tr("Deletes everything on the device and resets it"), "edit-delete-symbolic")
+    const wiped = text.Copy(device.id)
+    const wipedName = text.Copy(device.name)
+    suffixButton(wipe, tr("Erase…"), true, fn() void capture(shown, $wiped, $wipedName) {
+        const id = text.Copy(wiped)
+        const done = i18n.Fill1(tr("Erasing %s waits for a second administrator"), wipedName)
+        confirm(shown, i18n.Fill1(tr("Erase %s?"), wipedName),
+            i18n.Fill1(tr("Erases %s after a second administrator approves."), wipedName), tr("Erase"),
+            fn() void capture(shown, $id, $done) { act(shown, "send", id, "wipe", done) })
+    })
+    danger.AddRow(wipe.AsWidget())
+    const retire = row(tr("Stop Managing"), tr("The device leaves the organization; pending actions are canceled"), "list-remove-symbolic")
+    const retired = text.Copy(device.id)
+    const retiredName = text.Copy(device.name)
+    suffixButton(retire, tr("Remove…"), true, fn() void capture(shown, $retired, $retiredName) {
+        const id = text.Copy(retired)
+        const done = i18n.Fill1(tr("%s is no longer managed"), retiredName)
+        confirm(shown, i18n.Fill1(tr("Stop Managing %s?"), retiredName),
+            i18n.Fill1(tr("%s no longer receives actions or policies."), retiredName), tr("Remove"),
+            fn() void capture(shown, $id, $done) {
+                choose("", "")
+                act(shown, "retire", id, "", done)
+            })
+    })
+    danger.AddRow(retire.AsWidget())
+    box.Append(danger.Root)
+
+    if commands.Len() > 0 {
+        const history = sinty.NewPreferencesGroup(tr("Recent Actions"))
+        commands.Each(fn(index i32, command fleetCommand) void capture(history) {
+            discard index
+            const entry = row(kindLabel(command.kind),
+                stateLabel(command.state) + " · " + ago(command.created) + " · " + command.by,
+                if command.state == "failed" { "dialog-error-symbolic" } else { "emblem-ok-symbolic" })
+            if command.output != "" { entry.Row.SetTooltipText(command.output) }
+            history.AddRow(entry.AsWidget())
+        })
+        box.Append(history.Root)
+    }
+    shown.stack.SetVisibleChildName("device")
+}
+
+fn addAction(group sinty.PreferencesGroup, shown itView, device fleetDevice, kind String, icon String) void {
+    const entry = row(kindLabel(kind), "", icon)
+    const id = text.Copy(device.id)
+    const sent = text.Copy(kind)
+    const done = i18n.Fill2(tr("%s sent to %s"), kindLabel(kind), device.name)
+    suffixButton(entry, tr("Send"), false, fn() void capture(shown, $id, $sent, $done) { act(shown, "send", id, sent, done) })
+    group.AddRow(entry.AsWidget())
+}
+
+fn showRequests(shown itView, waiting col.Vec<fleetCommand>) void {
+    const box = shown.requestsBox.Box
+    clear(box)
+    if waiting.Len() == 0 {
+        box.Append(sinty.NewStatusPage("emblem-ok-symbolic", tr("Nothing to Approve"), "").Root)
+        shown.stack.SetVisibleChildName("requests")
+        return
+    }
+    const group = sinty.NewPreferencesGroup(tr("Waiting for Approval"))
+    const me = currentUser()
+    waiting.Each(fn(index i32, command fleetCommand) void capture(shown, group, me) {
+        discard index
+        const device = deviceName(command.device, command.device)
+        const entry = row(i18n.Fill2(tr("%s on %s"), kindLabel(command.kind), device),
+            i18n.Fill2(tr("Asked by %s, %s"), command.by, ago(command.created)), "dialog-warning-symbolic")
+        const canceled = text.Copy(command.id)
+        suffixButton(entry, tr("Cancel"), false, fn() void capture(shown, $canceled) {
+            act(shown, "cancel", canceled, "", tr("Request canceled"))
+        })
+        if !text.Equal(command.by, me) {
+            const id = text.Copy(command.id)
+            const title = i18n.Fill2(tr("Approve: %s on %s?"), kindLabel(command.kind), device)
+            const body = i18n.Fill2(tr("Requested by %s. Once approved, %s applies it at its next check-in."), command.by, device)
+            suffixButton(entry, tr("Approve…"), true, fn() void capture(shown, $id, $title, $body) {
+                const approved = text.Copy(id)
+                confirm(shown, title, body, tr("Approve"), fn() void capture(shown, $approved) {
+                    act(shown, "approve", approved, "", tr("Approved"))
+                })
+            })
+        }
+        group.AddRow(entry.AsWidget())
+    })
+    box.Append(group.Root)
+    shown.stack.SetVisibleChildName("requests")
+}
+
+fn showActivity(shown itView, entries col.Vec<fleetEntry>) void {
+    const box = shown.activityBox.Box
+    clear(box)
+    const group = sinty.NewDescribedPreferencesGroup("", tr("Signed record of every change, newest first."))
+    entries.Each(fn(index i32, entry fleetEntry) void capture(group) {
+        discard index
+        var who = text.Copy(entry.actor)
+        if text.StartsWith(entry.actor, "device:") {
+            who = deviceName(texts.Slice(entry.actor, 7, text.ByteLen(entry.actor)), tr("A device"))
+        }
+        group.AddRow(row(who + ": " + describeEntry(entry), localTime(entry.time), "").AsWidget())
+    })
+    box.Append(group.Root)
+    shown.stack.SetVisibleChildName("activity")
+}
+
+fn localTime(when Option<gio.DateTime>) String {
+    match when {
+        Some(time): {
+            const local = time.ToLocal() else { return "" }
+            const shown = local.Format("%x %X") else { return "" }
+            shown
+        }
+        None: ""
+    }
+}
+
+fn detailOf(entry fleetEntry, key String) String {
+    var value = ""
+    discard entry.detail.Visit(key, fn(found String) void capture(&value) { value = text.Copy(found) })
+    value
+}
+
+fn describeEntry(entry fleetEntry) String {
+    const device = deviceName(entry.target, entry.target)
+    const kind = gio.Utf8Strdown(kindLabel(detailOf(entry, "kind")))
+    if entry.deed == "token.create" return i18n.Fill1(tr("created an enrollment code for %s"), entry.target)
+    if entry.deed == "policy.set" return i18n.Fill1(tr("changed the %s policy"), entry.target)
+    if entry.deed == "device.enroll" return i18n.Fill1(tr("joined the %s group"), detailOf(entry, "group"))
+    if entry.deed == "device.retire" return i18n.Fill1(tr("removed %s from management"), device)
+    if entry.deed == "command.create" {
+        if detailOf(entry, "state") == "waiting_approval" {
+            return i18n.Fill2(tr("asked %s to %s, waiting for a second administrator"), device, kind)
+        }
+        return i18n.Fill2(tr("asked %s to %s"), device, kind)
+    }
+    if entry.deed == "command.approve" return i18n.Fill2(tr("approved: %s on %s"), kind, device)
+    if entry.deed == "command.cancel" return i18n.Fill2(tr("canceled: %s on %s"), kind, device)
+    if entry.deed == "command.done" return i18n.Fill1(tr("%s done"), kind)
+    if entry.deed == "command.failed" return i18n.Fill1(tr("%s failed"), kind)
+    if entry.deed == "command.expired" return i18n.Fill1(tr("%s expired"), kind)
+    text.Copy(entry.deed)
+}
+
+fn checkRow(title String, good bool, yes String, no String) sinty.ActionRow {
+    if good return row(title, yes, "emblem-ok-symbolic")
+    row(title, no, "dialog-warning-symbolic")
+}
+
+fn act(shown itView, op String, target String, kind String, done String) void {
+    const server = currentFleet() else { return }
+    const message = text.Copy(done)
+    server.perform(op, target, kind, fn(result Result<void, fleetProblem>) void capture(shown, $message) {
+        match result {
+            Ok: toast(shown, message)
+            Err(problem): {
+                match problem.kind {
+                    Stronger: {
+                        shown.stack.SetVisibleChildName("stronger")
+                        return
+                    }
+                    _: toast(shown, problem.message)
+                }
+            }
+        }
+        refresh(shown)
+    })
+}
+
+fn confirm(shown itView, title String, body String, command String, $then fn() void) void {
+    const dialog = sinty.NewConfirmDialog(shown.window.Window, title, "dialog-warning-symbolic", body, command, .Destructive)
+    dialog.OnResponse(fn(response sinty.ConfirmResponse) void capture($then) {
+        match response {
+            Primary: then()
+            _: {}
+        }
+    })
+    dialog.Present()
+}
+
+fn stepUp(shown itView) void {
+    const server = currentFleet() else { return }
+    shown.stack.SetVisibleChildName("loading")
+    const acr = wantedAcr.With(fn(held String) String { text.Copy(held) })
+    server.signInAgain(acr, fn(result Result<void, String>) void capture(shown) {
+        match result {
+            Ok: {}
+            Err(problem): toast(shown, problem)
+        }
+        refresh(shown)
+    })
+}
+
+fn toast(shown itView, message String) void { shown.window.AddToast(sinty.NewToast(message)) }
+
+fn describe(device fleetDevice) String {
+    var parts = texts.NewList()
+    if device.model != "" { parts.Append(text.Copy(device.model)) }
+    if device.os != "" { parts.Append(texts.Trim(device.os + " " + device.version)) }
+    if device.channel != "" { parts.Append(text.Copy(device.channel)) }
+    if parts.Len() == 0 return text.Copy(device.hostname)
+    texts.Join(parts, " · ")
+}
+
+fn problemList(issues col.Vec<String>) String {
+    var words = texts.NewList()
+    issues.Each(fn(index i32, issue String) void capture(&words) {
+        discard index
+        words.Append(issueLabel(issue))
+    })
+    texts.Join(words, ", ")
+}
+
+fn issueLabel(issue String) String {
+    if issue == "not_encrypted" return tr("Not encrypted")
+    if issue == "not_sealed" return tr("Keys not sealed to this hardware")
+    if issue == "firewall_off" return tr("Firewall off")
+    if issue == "not_seen" return tr("Not seen for a week")
+    text.Copy(issue)
+}
+
+fn kindLabel(kind String) String {
+    if kind == "lock" return tr("Lock Screens")
+    if kind == "logout" return tr("Sign Everyone Out")
+    if kind == "reboot" return tr("Restart")
+    if kind == "update" return tr("Install Updates")
+    if kind == "sync-policy" return tr("Apply Policy")
+    if kind == "wipe" return tr("Erase")
+    text.Copy(kind)
+}
+
+fn updateLabel(state String) String {
+    if state == "idle" return tr("Up to date")
+    if state == "available" return tr("An update is available")
+    if state == "downloading" return tr("Downloading an update")
+    if state == "ready" return tr("Update ready, restarts to finish")
+    if state == "error" return tr("The last update check failed")
+    text.Copy(state)
+}
+
+fn stateLabel(state String) String {
+    if state == "waiting_approval" return tr("Waiting for approval")
+    if state == "queued" return tr("Queued")
+    if state == "sent" return tr("Sent")
+    if state == "done" return tr("Done")
+    if state == "failed" return tr("Failed")
+    if state == "expired" return tr("Expired")
+    if state == "canceled" return tr("Canceled")
+    text.Copy(state)
+}
+
+fn ago(when Option<gio.DateTime>) String {
+    match when {
+        Some(time): {
+            const now = gio.NewDateTimeNowUtc() else { return tr("Never") }
+            agoSeconds(reals.Larger(0.0, reals.Of(now.Difference(time)) / 1000000.0))
+        }
+        None: tr("Never")
+    }
+}
+
+/// Words for a time some seconds in the past.
+fn agoSeconds(seconds f64) String {
+    if seconds < 90.0 return tr("Just now")
+    if seconds < 5400.0 return counted("%d minute ago", "%d minutes ago", seconds / 60.0)
+    if seconds < 129600.0 return counted("%d hour ago", "%d hours ago", seconds / 3600.0)
+    counted("%d day ago", "%d days ago", seconds / 86400.0)
+}
+
+fn counted(singular String, plural String, value f64) String {
+    const form = i32.From(reals.Whole(value)) else { 0 }
+    const shown = i32.From(reals.Whole(reals.Rounded(value))) else { 0 }
+    i18n.Fill1(trn(singular, plural, form), number(shown))
+}
+
+fn number(value i32) String { format.I64(i64.From(value)) }

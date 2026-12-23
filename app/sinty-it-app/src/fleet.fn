@@ -1,0 +1,388 @@
+package main
+
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sinty.json as json
+import sit.gio as gio
+import std.format
+import std.json as tree
+import std.text
+
+/// Why a request to the management server failed.
+enum fleetProblemKind {
+    /// The server wants a recent confirmation of the sign in.
+    Stronger
+    /// The account does not manage devices.
+    Refused
+    /// The account needs a new sign in.
+    SignedOut
+    Failed
+}
+
+struct fleetProblem {
+    kind fleetProblemKind
+    message String
+}
+
+/// A device of the organization.
+struct fleetDevice {
+    id String
+    name String
+    group String
+    seen Option<gio.DateTime>
+    enrolled Option<gio.DateTime>
+    hostname String
+    os String
+    version String
+    arch String
+    model String
+    channel String
+    lastUser String
+    bootHealth String
+    diskFree i64
+    encrypted bool
+    sealed bool
+    firewall bool
+    issues col.Vec<String>
+}
+
+/// An action sent to a device.
+struct fleetCommand {
+    id String
+    device String
+    kind String
+    by String
+    state String
+    output String
+    created Option<gio.DateTime>
+}
+
+/// A line of the signed record.
+struct fleetEntry {
+    time Option<gio.DateTime>
+    actor String
+    deed String
+    target String
+    detail col.Map<String>
+}
+
+struct fleetDetail {
+    device fleetDevice
+    commands col.Vec<fleetCommand>
+}
+
+struct fleetActivity {
+    names col.Map<String>
+    entries col.Vec<fleetEntry>
+}
+
+fn timeOf(value String) Option<gio.DateTime> {
+    if value == "" || text.StartsWith(value, "0001-") return .None
+    gio.NewDateTimeFromIso8601(value, .Some(gio.NewTimeZoneUtc()))
+}
+
+fn deviceOf($source own tree.Object) fleetDevice {
+    var object = source
+    const taken = json.TakeObject(&object, "facts")
+    var facts = match taken {
+        Some(found): found
+        None: tree.NewObject()
+    }
+    var issues = col.NewVec<String>()
+    match json.TakeArray(&object, "issues") {
+        Some(found): {
+            var list = found
+            while true {
+                const value = list.PopFront() else { break }
+                match json.TextOf(value) {
+                    Some(issue): issues.Push($issue)
+                    None: {}
+                }
+            }
+        }
+        None: {}
+    }
+    fleetDevice {
+        id = json.TakeText(&object, "id", "")
+        name = json.TakeText(&object, "name", "")
+        group = json.TakeText(&object, "group", "")
+        seen = timeOf(json.TakeText(&object, "seen", ""))
+        enrolled = timeOf(json.TakeText(&object, "enrolled", ""))
+        hostname = json.TakeText(&facts, "hostname", "")
+        os = json.TakeText(&facts, "os", "")
+        version = json.TakeText(&facts, "version", "")
+        arch = json.TakeText(&facts, "arch", "")
+        model = json.TakeText(&facts, "model", "")
+        channel = json.TakeText(&facts, "channel", "")
+        lastUser = json.TakeText(&facts, "last_user", "")
+        bootHealth = json.TakeText(&facts, "boot_health", "")
+        diskFree = json.TakeInt(&facts, "disk_free", 0)
+        encrypted = json.TakeBool(&facts, "encrypted", false)
+        sealed = json.TakeBool(&facts, "sealed", false)
+        firewall = json.TakeBool(&facts, "firewall", false)
+        issues = issues
+    }
+}
+
+fn commandOf($source own tree.Object) fleetCommand {
+    var object = source
+    fleetCommand {
+        id = json.TakeText(&object, "id", "")
+        device = json.TakeText(&object, "device", "")
+        kind = json.TakeText(&object, "kind", "")
+        by = json.TakeText(&object, "by", "")
+        state = json.TakeText(&object, "state", "")
+        output = json.TakeText(&object, "output", "")
+        created = timeOf(json.TakeText(&object, "created", ""))
+    }
+}
+
+fn entryOf($source own tree.Object) fleetEntry {
+    var object = source
+    fleetEntry {
+        time = timeOf(json.TakeText(&object, "time", ""))
+        actor = json.TakeText(&object, "actor", "")
+        deed = json.TakeText(&object, "action", "")
+        target = json.TakeText(&object, "target", "")
+        detail = textsOf(json.TakeObject(&object, "detail"))
+    }
+}
+
+fn textsOf($source Option<own tree.Object>) col.Map<String> {
+    var found = col.NewMap<String>()
+    match source {
+        Some(object): {
+            var fields = object
+            while true {
+                const field = fields.PopFront() else { break }
+                match json.TextOf(field.Value) {
+                    Some(value): found.Set(field.Key, $value)
+                    None: {}
+                }
+            }
+        }
+        None: {}
+    }
+    found
+}
+
+/// Hands every object of an array member to visit.
+fn eachObject(&object tree.Object, key String, visit fn($own tree.Object) void) void {
+    match json.TakeArray(&object, key) {
+        Some(found): {
+            var list = found
+            while true {
+                const value = list.PopFront() else { break }
+                match value {
+                    Object(item): visit($item)
+                    _: {}
+                }
+            }
+        }
+        None: {}
+    }
+}
+
+/// The management server of an organization account.
+struct fleet implements col.Cloner<fleet> {
+    account sinty.Account
+    baseUrl String
+
+    fn Clone(self) fleet { fleet { account = self.account.Clone() baseUrl = text.Copy(self.baseUrl) } }
+
+    fn call(self, method String, path String, body String, $done fn($Result<own tree.Object, fleetProblem>) void) void {
+        var request = sinty.NewHttpCall(method, self.baseUrl + path)
+        if body != "" {
+            request.Body = text.Copy(body)
+            request.SetHeader("Content-Type", "application/json")
+        }
+        const identity = self.account.Identity()
+        sinty.NewAccountClient(self.account, .Devices).Send($request, fn(result Result<sinty.AccountAnswer, sinty.AccountProblem>) void capture($done, $identity) {
+            done(match result {
+                Ok(answer): fleetAnswer(answer, identity)
+                Err(problem): .Err(fleetProblem {
+                    kind = match problem.Kind {
+                        NeedsReauth: fleetProblemKind.SignedOut
+                        _: fleetProblemKind.Failed
+                    }
+                    message = text.Copy(problem.Message)
+                })
+            })
+        })
+    }
+
+    fn signInAgain(self, acr String, $done fn(Result<void, String>) void) void {
+        const level = if acr != "" { text.Copy(acr) } else { "sinty:3" }
+        self.account.StepUp(level, $done)
+    }
+
+    fn loadMe(self, $done fn(Result<String, fleetProblem>) void) void {
+        self.call("GET", "/api/v1/me", "", fn($result Result<own tree.Object, fleetProblem>) void capture($done) {
+            match result {
+                Ok(object): {
+                    var fields = $object
+                    done(.Ok(json.TakeText(&fields, "user", "")))
+                }
+                Err(problem): done(.Err($problem))
+            }
+        })
+    }
+
+    fn devices(self, $done fn(Result<col.Vec<fleetDevice>, fleetProblem>) void) void {
+        self.call("GET", "/api/v1/devices", "", fn($result Result<own tree.Object, fleetProblem>) void capture($done) {
+            match result {
+                Ok(object): {
+                    var fields = $object
+                    var list = col.NewVec<fleetDevice>()
+                    eachObject(&fields, "devices", fn($item own tree.Object) void capture(&list) { list.Push(deviceOf($item)) })
+                    done(.Ok(list))
+                }
+                Err(problem): done(.Err($problem))
+            }
+        })
+    }
+
+    fn device(self, id String, $done fn(Result<fleetDetail, fleetProblem>) void) void {
+        self.call("GET", "/api/v1/devices/" + gio.UriEscapeString(id, "", true), "", fn($result Result<own tree.Object, fleetProblem>) void capture($done) {
+            match result {
+                Ok(object): {
+                    var fields = $object
+                    const commands = commandsOf(&fields)
+                    const device = match json.TakeObject(&fields, "device") {
+                        Some(found): found
+                        None: tree.NewObject()
+                    }
+                    done(.Ok(fleetDetail { device = deviceOf($device) commands = commands }))
+                }
+                Err(problem): done(.Err($problem))
+            }
+        })
+    }
+
+    fn waiting(self, $done fn(Result<col.Vec<fleetCommand>, fleetProblem>) void) void {
+        self.call("GET", "/api/v1/commands?state=waiting_approval", "", fn($result Result<own tree.Object, fleetProblem>) void capture($done) {
+            match result {
+                Ok(object): {
+                    var fields = $object
+                    done(.Ok(commandsOf(&fields)))
+                }
+                Err(problem): done(.Err($problem))
+            }
+        })
+    }
+
+    fn perform(self, op String, target String, kind String, $done fn(Result<void, fleetProblem>) void) void {
+        const escaped = gio.UriEscapeString(target, "", true)
+        var method = "DELETE"
+        var path = "/api/v1/devices/" + escaped
+        var body = ""
+        if op == "send" {
+            method = "POST"
+            path = "/api/v1/devices/" + escaped + "/commands"
+            var writer = json.NewWriter(false)
+            writer.BeginObject()
+            writer.SetMemberName("kind")
+            writer.AddStringValue(kind)
+            writer.EndObject()
+            body = writer.Text()
+        }
+        if op == "approve" || op == "cancel" {
+            method = "POST"
+            path = "/api/v1/commands/" + escaped + "/" + op
+        }
+        self.call(method, path, body, fn($result Result<own tree.Object, fleetProblem>) void capture($done) {
+            match result {
+                Ok(_): done(.Ok)
+                Err(problem): done(.Err($problem))
+            }
+        })
+    }
+
+    fn activity(self, $done fn(Result<fleetActivity, fleetProblem>) void) void {
+        self.call("GET", "/api/v1/audit", "", fn($result Result<own tree.Object, fleetProblem>) void capture($done) {
+            match result {
+                Ok(object): {
+                    var fields = $object
+                    var entries = col.NewVec<fleetEntry>()
+                    const names = textsOf(json.TakeObject(&fields, "devices"))
+                    eachObject(&fields, "entries", fn($item own tree.Object) void capture(&entries) { entries.Push(entryOf($item)) })
+                    done(.Ok(fleetActivity { names = names entries = entries }))
+                }
+                Err(problem): done(.Err($problem))
+            }
+        })
+    }
+}
+
+fn commandsOf(&object tree.Object) col.Vec<fleetCommand> {
+    var list = col.NewVec<fleetCommand>()
+    eachObject(&object, "commands", fn($item own tree.Object) void capture(&list) { list.Push(commandOf($item)) })
+    list
+}
+
+/// Returns the address of the management server of an account.
+fn fleetAddress(account sinty.Account) Option<String> {
+    if !account.HasCapability(.Devices) return .None
+    const url = account.GetEndpoint("sinty-it") else { return .None }
+    if url == "" return .None
+    if text.EndsWith(url, "/") {
+        const cut = text.Slice(url, 0, text.ByteLen(url) - 1) else { return .Some(url) }
+        return .Some(cut)
+    }
+    .Some(url)
+}
+
+@threadlocal
+var wantedAcr String = ""
+
+fn fleetAnswer(answer sinty.AccountAnswer, identity String) Result<own tree.Object, fleetProblem> {
+    const status = answer.Answer.Status
+    match answer.StepUpAcr() {
+        Some(acr): {
+            const level = if acr != "" { acr } else { "sinty:3" }
+            wantedAcr.Edit(fn(&held String) void capture(level) { held = text.Copy(level) })
+            return .Err(fleetProblem {
+                kind = .Stronger message = tr("Confirm on one of your devices to manage this organization.")
+            })
+        }
+        None: {}
+    }
+    if status == 403 return .Err(fleetProblem {
+        kind = .Refused message = i18n.Fill1(tr("%s does not manage devices in this organization."), identity)
+    })
+    if status == 204 return .Ok(tree.NewObject())
+    const parsed = tree.Parse(answer.Answer.Text())
+    if !answer.Answer.Ok() {
+        const code = match parsed {
+            Ok(value): match value {
+                Object(object): {
+                    var fields = $object
+                    json.TakeText(&fields, "error", "")
+                }
+                _: ""
+            }
+            Err(_): ""
+        }
+        return .Err(fleetProblem { kind = .Failed message = messageFor(code, status) })
+    }
+    match parsed {
+        Ok(value): match value {
+            Object(object): .Ok(object)
+            _: .Err(unexpectedAnswer())
+        }
+        Err(problem): .Err(fleetProblem { kind = .Failed message = json.ErrorText(answer.Answer.Text(), problem) })
+    }
+}
+
+fn unexpectedAnswer() fleetProblem {
+    fleetProblem { kind = .Failed message = i18n.Tr("The server sent an unexpected answer") }
+}
+
+fn messageFor(code String, status i32) String {
+    if code == "second_admin" return tr("Another administrator has to approve this.")
+    if code == "not_waiting" return tr("Request expired.")
+    if code == "not_found" return tr("Device no longer managed.")
+    if code == "unknown_command" return tr("Unsupported action on this device.")
+    i18n.Fill1(tr("Server error %u."), format.I64(i64.From(status)))
+}
