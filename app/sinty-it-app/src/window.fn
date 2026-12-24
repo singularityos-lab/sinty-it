@@ -205,6 +205,7 @@ fn clear(box sit.Box) void {
     while true {
         const child = box.GetFirstChild() else { return }
         box.Remove(child)
+        sit.ReleaseWidget(child)
     }
 }
 
