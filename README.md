@@ -15,6 +15,9 @@ sinty-it serve -issuer https://id.example.org -client it -secret-file it.secret 
   -accept it-cli,desktop -public https://it.example.org -admins alice,bob
 ```
 
+`-admins` takes the names people sign in with, or their IDs. A name keeps its
+rights when it is given to somebody else; an ID stays with one person.
+
 The web console is served at the public address. It shows which devices need
 attention, the requests waiting for a second administrator, each device's
 protection and command history, the policy of every group, the active

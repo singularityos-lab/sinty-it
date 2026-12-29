@@ -72,7 +72,8 @@ func New(cfg Config, auth rp.Authenticator, store *state.Store, log *audit.Log) 
 	}
 	s := &Server{cfg: cfg, Store: store, Audit: log, Now: time.Now}
 	s.Web = rp.NewWeb(auth, "sinty_it", cfg.Secure, func(c rp.Claims) (string, error) {
-		if !slices.Contains(cfg.Admins, c.Subject) {
+		// -admins holds the names people type or the IDs of the organisation.
+		if !slices.Contains(cfg.Admins, c.Subject) && (c.Name == "" || !slices.Contains(cfg.Admins, c.Name)) {
 			return "", errNotAdmin
 		}
 		return c.Subject, nil

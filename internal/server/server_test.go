@@ -37,7 +37,8 @@ func (fakeAuth) Access(_ context.Context, bearer string) (rp.Claims, error) {
 	if !ok {
 		return rp.Claims{}, rp.ErrToken
 	}
-	return rp.Claims{Subject: who, Level: int(level[0] - '0')}, nil
+	subject, name, _ := strings.Cut(who, "/")
+	return rp.Claims{Subject: subject, Name: name, Level: int(level[0] - '0')}, nil
 }
 
 type lab struct {
@@ -118,6 +119,9 @@ func TestFleet(t *testing.T) {
 	}
 	if c := l.call("mallory:3", "GET", "/api/v1/devices", nil, nil); c != http.StatusForbidden {
 		t.Fatalf("someone who is not an administrator got %d", c)
+	}
+	if c := l.call("u1f/bob:3", "GET", "/api/v1/devices", nil, nil); c != http.StatusOK {
+		t.Fatalf("an administrator listed by name got %d", c)
 	}
 	if c := l.call("alice:2", "GET", "/api/v1/devices", nil, nil); c != http.StatusForbidden {
 		t.Fatalf("an administrator without a device sign-in got %d", c)
